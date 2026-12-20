@@ -6,9 +6,32 @@
 (function () {
   'use strict';
 
-  var CHANNEL_CONFIG_VERSION = 'v6';
+  var CHANNEL_CONFIG_VERSION = 'v7';
 
   var isLocalServer = (window.location.protocol === 'http:' && window.location.hostname !== 'alazarr15.github.io');
+
+  function getRemoteRoomId() {
+    try {
+      var search = window.location.search || '';
+      var match = search.match(/[?&]room=([^&]+)/);
+      if (match && match[1]) {
+        var fromUrl = decodeURIComponent(match[1]).replace(/^\s+|\s+$/g, '');
+        if (fromUrl) {
+          localStorage.setItem('tv_remote_room', fromUrl);
+          return fromUrl;
+        }
+      }
+      var saved = localStorage.getItem('tv_remote_room');
+      if (saved) return saved;
+    } catch (e) {}
+    return 'alazar_tv_football';
+  }
+
+  function isValidStreamUrl(url) {
+    if (typeof url !== 'string') return false;
+    var u = url.replace(/^\s+|\s+$/g, '');
+    return u.indexOf('http://') === 0 || u.indexOf('https://') === 0 || (isLocalServer && u.indexOf('/live.ts') === 0);
+  }
 
   // --- Default Channel List ---
   var DEFAULT_CHANNELS = [
@@ -115,6 +138,11 @@
     if (!channels || channels.length === 0) {
       channels = DEFAULT_CHANNELS.slice(0);
       saveChannels();
+    }
+
+    if (isLocalServer && channels.length > 0 && channels[0].url.indexOf('/live.ts') !== 0) {
+      channels[0].url = '/live.ts';
+      channels[0].category = 'Bravia KDL';
     }
   }
 
@@ -323,8 +351,8 @@
   }
 
   // --- Video Playback Engine ---
-  function playStream(url) {
-    showStatus('Connecting Stream...');
+  function playStream(url, initialStatus) {
+    showStatus(initialStatus || 'Connecting Stream...');
     if (statusSpinner) statusSpinner.style.display = 'block';
     if (braviaTip) addClass(braviaTip, 'hidden');
 
@@ -339,11 +367,13 @@
       hlsInstance = null;
     }
 
+    var isLiveTs = (url && url.indexOf('/live.ts') === 0);
     var hasNative = supportsNativeHls();
     var hasMse = supportsMse();
 
     // If neither native HLS nor MSE is supported (typical for non-Android Sony Bravia Internet Browser)
-    if (!hasNative && !hasMse) {
+    // Skip this gate for the server's native MPEG-TS relay (/live.ts).
+    if (!isLiveTs && !hasNative && !hasMse) {
       showBraviaAlert();
       return;
     }
@@ -360,21 +390,27 @@
       console.warn('Native video assign error:', e);
     }
 
-    // If not playing within 6 seconds, check fallback
-    playbackTimeout = setTimeout(function () {
-      if (video && (video.paused || video.currentTime === 0)) {
-        console.log('Stream not progressing, trying fallback...');
-        if (hasMse) {
-          fallbackToHls(url);
-        } else {
-          showBraviaAlert();
+    // If not playing within 6 seconds, check fallback (HLS only; never feed /live.ts into hls.js)
+    if (!isLiveTs) {
+      playbackTimeout = setTimeout(function () {
+        if (video && (video.paused || video.currentTime === 0)) {
+          console.log('Stream not progressing, trying fallback...');
+          if (hasMse) {
+            fallbackToHls(url);
+          } else {
+            showBraviaAlert();
+          }
         }
-      }
-    }, 6000);
+      }, 6000);
+    }
 
     function handleNativeError() {
       video.removeEventListener('error', handleNativeError, false);
       if (playbackTimeout) clearTimeout(playbackTimeout);
+      if (isLiveTs) {
+        showStatus('Local relay error. Press Reload.');
+        return;
+      }
       if (hasMse) {
         fallbackToHls(url);
       } else {
@@ -471,7 +507,7 @@
     document.head.appendChild(script);
   }
 
-  function selectChannel(index) {
+  function selectChannel(index, initialStatus) {
     if (index < 0 || index >= channels.length) return;
     currentChannelIndex = index;
     var ch = channels[currentChannelIndex];
@@ -479,7 +515,7 @@
       currentChannelNameEl.textContent = ch.name;
     }
     document.title = ch.name + ' - TV Player';
-    playStream(ch.url);
+    playStream(ch.url, initialStatus);
   }
 
   // --- Aspect Ratio Toggle ---
@@ -763,27 +799,100 @@
     }
   }
 
-  // --- Real-Time Phone Remote Sync Listener ---
+  // --- Real-Time Phone Remote Sync Listener (Strict ES5 XHR Polling) ---
   function initRemoteSync() {
-    var ROOM_ID = 'alazar_tv_football';
-    var NTFY_SSE_URL = 'https://ntfy.sh/' + ROOM_ID + '/sse';
+    var ROOM_ID = getRemoteRoomId();
+    var CLOUD_POLL_URL = 'https://textdb.dev/api/data/' + encodeURIComponent(ROOM_ID);
+    var LOCAL_POLL_URL = '/api/stream';
+    var POLL_INTERVAL = 2500;
+    var lastCmdId = null;
+    var baselineDone = false;
+    var pollInFlight = false;
 
-    function handleRemoteAction(cmd) {
-      if (!cmd) return;
-      console.log('[Remote Sync] Command received:', cmd);
+    try {
+      lastCmdId = localStorage.getItem('tv_last_remote_id');
+    } catch (e) {}
 
-      if (cmd.action === 'play' && cmd.url) {
+    function saveLastCmdId(id) {
+      lastCmdId = id;
+      try {
+        localStorage.setItem('tv_last_remote_id', id);
+      } catch (e) {}
+    }
+
+    function sendToLocalServer(cmd) {
+      if (!isLocalServer) return;
+      try {
+        var postXhr = new XMLHttpRequest();
+        postXhr.open('POST', LOCAL_POLL_URL, true);
+        postXhr.setRequestHeader('Content-Type', 'application/json');
+        postXhr.send(JSON.stringify(cmd));
+      } catch (e) {}
+    }
+
+    function handleRemoteAction(cmd, source, isInitialPoll) {
+      if (!cmd || !cmd.action) return;
+
+      var cmdId = cmd.id ? String(cmd.id) : '';
+      if (cmdId && cmdId === lastCmdId) {
+        return;
+      }
+
+      // On first poll after page load, never re-fire button commands (play_pause, reload, etc.)
+      // and ignore local server's initial default state ('init_0').
+      if (isInitialPoll && cmd.action !== 'play') {
+        if (cmdId) saveLastCmdId(cmdId);
+        return;
+      }
+      if (isInitialPoll && source === 'local' && cmdId === 'init_0') {
+        saveLastCmdId(cmdId);
+        return;
+      }
+
+      if (cmdId) {
+        saveLastCmdId(cmdId);
+      }
+
+      console.log('[Remote Sync:' + source + '] Command received:', cmd);
+
+      if (cmd.action === 'play' && isValidStreamUrl(cmd.url)) {
+        var cleanUrl = String(cmd.url).replace(/^\s+|\s+$/g, '');
+        var cleanName = cmd.name ? String(cmd.name).replace(/^\s+|\s+$/g, '') : 'Remote Stream';
+        if (!cleanName) cleanName = 'Remote Stream';
+
+        if (isLocalServer && source !== 'local') {
+          sendToLocalServer({
+            id: cmdId,
+            action: 'play',
+            url: cleanUrl,
+            name: cleanName
+          });
+        }
+
+        var playbackUrl = cleanUrl;
+        if (isLocalServer) {
+          var ver = cmd.version ? String(cmd.version) : (cmdId || String(new Date().getTime()));
+          playbackUrl = '/live.ts?v=' + encodeURIComponent(ver);
+        }
+
         var newCh = {
-          id: 'remote_' + new Date().getTime(),
-          name: cmd.name || 'Remote Stream',
-          url: cmd.url,
-          category: 'Remote'
+          id: 'remote_' + (cmdId || new Date().getTime()),
+          name: cleanName,
+          url: playbackUrl,
+          category: isLocalServer ? 'Bravia KDL' : 'Remote'
         };
-        channels.unshift(newCh);
+
+        if (channels.length > 0 && channels[0].url === playbackUrl) {
+          channels[0].name = cleanName;
+        } else {
+          channels.unshift(newCh);
+          if (channels.length > 15) {
+            channels = channels.slice(0, 15);
+          }
+        }
+
         saveChannels();
-        selectChannel(0);
-        showStatus('📱 Stream updated from Phone Remote!');
-        setTimeout(hideStatus, 4000);
+        selectChannel(0, 'Remote: Loading ' + cleanName + '...');
       } else if (cmd.action === 'play_pause') {
         if (video.paused) {
           safePlay();
@@ -799,46 +908,71 @@
       }
     }
 
-    // 1. EventSource (SSE from ntfy.sh cloud broker)
-    if (typeof window.EventSource !== 'undefined') {
+    function pollOnce() {
+      if (pollInFlight) return;
+      pollInFlight = true;
+
+      var targetUrl = (isLocalServer ? LOCAL_POLL_URL : CLOUD_POLL_URL) + '?t=' + new Date().getTime();
+      var source = isLocalServer ? 'local' : 'cloud';
+      var xhr;
+
       try {
-        var es = new EventSource(NTFY_SSE_URL);
-        es.onmessage = function (e) {
-          try {
-            var data = JSON.parse(e.data);
-            var payload = null;
-            if (typeof data.message === 'string') {
-              try {
-                payload = JSON.parse(data.message);
-              } catch (err) {
-                payload = { action: 'play', url: data.message };
+        xhr = new XMLHttpRequest();
+        xhr.open('GET', targetUrl, true);
+        xhr.timeout = 5000;
+        xhr.onreadystatechange = function () {
+          if (xhr.readyState !== 4) return;
+          pollInFlight = false;
+
+          var isFirst = !baselineDone;
+          baselineDone = true;
+
+          if (xhr.status >= 200 && xhr.status < 300) {
+            var raw = (xhr.responseText || '').replace(/^\s+|\s+$/g, '');
+            if (!raw) return;
+            try {
+              var payload = JSON.parse(raw);
+              if (payload && payload.action) {
+                handleRemoteAction(payload, source, isFirst);
               }
-            } else if (data.cmd) {
-              payload = data.cmd;
+            } catch (err) {
+              console.warn('[Remote Sync] Parse error:', err);
             }
-            if (payload) {
-              handleRemoteAction(payload);
-            }
-          } catch (err) {
-            console.warn('[Remote Sync] Parse error:', err);
           }
         };
+        xhr.ontimeout = function () {
+          pollInFlight = false;
+          baselineDone = true;
+        };
+        xhr.onerror = function () {
+          pollInFlight = false;
+          baselineDone = true;
+        };
+        xhr.send(null);
       } catch (e) {
-        console.warn('[Remote Sync] EventSource failed:', e);
+        pollInFlight = false;
+        baselineDone = true;
       }
     }
 
-    // 2. LocalStorage Storage event (for same device / tab sync)
-    window.addEventListener('storage', function (e) {
-      if (e.key === 'tv_remote_command' && e.newValue) {
-        try {
-          var item = JSON.parse(e.newValue);
-          if (item && item.cmd) {
-            handleRemoteAction(item.cmd);
-          }
-        } catch (err) {}
-      }
-    }, false);
+    // Start polling immediately, then every 2.5 seconds
+    pollOnce();
+    setInterval(pollOnce, POLL_INTERVAL);
+
+    // Same-device / two-tab instant sync via localStorage
+    if (window.addEventListener) {
+      window.addEventListener('storage', function (e) {
+        e = e || window.event;
+        if (e.key === 'tv_remote_command' && e.newValue) {
+          try {
+            var item = JSON.parse(e.newValue);
+            if (item && item.cmd) {
+              handleRemoteAction(item.cmd, 'localStorage', false);
+            }
+          } catch (err) {}
+        }
+      }, false);
+    }
   }
 
   // --- Initial Startup ---

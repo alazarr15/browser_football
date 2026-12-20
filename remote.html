@@ -210,11 +210,46 @@
     .toast.show {
       transform: translateX(-50%) translateY(0);
     }
+    .toast.error {
+      background: var(--danger);
+      color: #fff;
+    }
+    .status-line {
+      font-size: 0.85rem;
+      text-align: center;
+      color: var(--text-muted);
+      min-height: 1.2em;
+    }
+    .status-line.ok {
+      color: var(--accent);
+    }
+    .status-line.err {
+      color: #f87171;
+    }
     .room-badge {
-      font-size: 0.75rem;
+      font-size: 0.78rem;
       color: var(--text-muted);
       text-align: center;
-      margin-top: 8px;
+      margin-top: 4px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+    .room-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      max-width: 300px;
+    }
+    .room-row input {
+      padding: 8px 10px;
+      font-size: 0.85rem;
+      text-align: center;
+    }
+    .room-row button {
+      padding: 8px 12px;
     }
   </style>
 </head>
@@ -246,6 +281,7 @@
       <button class="btn-primary" id="btn-send-stream">
         <span>&#9654;</span> Send to TV & Play
       </button>
+      <div id="status-line" class="status-line"></div>
     </section>
 
     <!-- TV Playback Controls Panel -->
@@ -282,7 +318,12 @@
     </section>
 
     <div class="room-badge">
-      Connected Room: <strong id="room-name">alazar_tv_football</strong>
+      <span>Sync Room ID (must match TV player)</span>
+      <div class="room-row">
+        <input type="text" id="room-input" value="alazar_tv_football" autocomplete="off" />
+        <button class="btn-paste" id="btn-save-room" type="button">Save</button>
+      </div>
+      <span id="mode-indicator"></span>
     </div>
   </div>
 
@@ -290,61 +331,162 @@
 
   <script>
     (function() {
-      var ROOM_ID = 'alazar_tv_football';
-      var NTFY_URL = 'https://ntfy.sh/' + ROOM_ID;
+      var CLOUD_SYNC_BASE = 'https://textdb.dev/api/data/';
+      var isLocalMode = (window.location.protocol === 'http:' && window.location.hostname !== 'alazarr15.github.io');
 
       var streamUrlInput = document.getElementById('stream-url');
       var channelNameInput = document.getElementById('channel-name');
       var btnSendStream = document.getElementById('btn-send-stream');
       var btnPaste = document.getElementById('btn-paste-clipboard');
+      var statusLine = document.getElementById('status-line');
       var toast = document.getElementById('toast');
+      var roomInput = document.getElementById('room-input');
+      var btnSaveRoom = document.getElementById('btn-save-room');
+      var modeIndicator = document.getElementById('mode-indicator');
 
       var btnPlayPause = document.getElementById('btn-play-pause');
       var btnReload = document.getElementById('btn-reload');
       var btnAspect = document.getElementById('btn-aspect');
       var btnFullscreen = document.getElementById('btn-fullscreen');
 
-      function showToast(msg) {
-        toast.innerHTML = '&#10004; ' + (msg || 'Sent to TV!');
-        toast.classList.add('show');
-        setTimeout(function() {
-          toast.classList.remove('show');
-        }, 2500);
+      var toastTimer = null;
+
+      function getRoomId() {
+        try {
+          var match = (window.location.search || '').match(/[?&]room=([^&]+)/);
+          if (match && match[1]) {
+            var fromUrl = decodeURIComponent(match[1]).trim();
+            if (fromUrl) {
+              localStorage.setItem('tv_remote_room', fromUrl);
+              return fromUrl;
+            }
+          }
+          var saved = localStorage.getItem('tv_remote_room');
+          if (saved) return saved;
+        } catch (e) {}
+        return 'alazar_tv_football';
       }
 
-      // Send command to TV via Cloud Relay & Local Server
-      function sendCommand(payload) {
-        // 1. Cloud Relay (works everywhere over internet)
-        try {
-          fetch(NTFY_URL, {
-            method: 'POST',
-            body: JSON.stringify(payload),
-            headers: { 'Title': 'TV Remote Command' }
-          }).catch(function(e) {
-            console.warn('Cloud relay publish error:', e);
-          });
-        } catch(e) {}
+      var ROOM_ID = getRoomId();
+      roomInput.value = ROOM_ID;
+      modeIndicator.textContent = isLocalMode
+        ? 'Mode: Local LAN + Cloud Sync (textdb.dev)'
+        : 'Mode: Cloud Sync (textdb.dev)';
 
-        // 2. Local Server Relay (if on http://192.168.x.x:8080)
-        try {
-          if (window.location.protocol === 'http:') {
+      btnSaveRoom.addEventListener('click', function() {
+        var nextRoom = roomInput.value.trim();
+        if (!nextRoom) {
+          showToast('Enter a room ID', true);
+          return;
+        }
+        ROOM_ID = nextRoom;
+        try { localStorage.setItem('tv_remote_room', ROOM_ID); } catch (e) {}
+        showToast('Room saved: ' + ROOM_ID, false);
+      });
+
+      function showToast(msg, isError) {
+        if (toastTimer) clearTimeout(toastTimer);
+        toast.textContent = (isError ? '✕ ' : '✓ ') + (msg || 'Sent to TV!');
+        if (isError) {
+          toast.classList.add('error');
+        } else {
+          toast.classList.remove('error');
+        }
+        toast.classList.add('show');
+        toastTimer = setTimeout(function() {
+          toast.classList.remove('show');
+        }, 3000);
+      }
+
+      function setStatus(msg, cls) {
+        statusLine.textContent = msg || '';
+        statusLine.className = 'status-line' + (cls ? ' ' + cls : '');
+      }
+
+      function isValidUrl(url) {
+        return typeof url === 'string' && (url.indexOf('http://') === 0 || url.indexOf('https://') === 0);
+      }
+
+      function createCommandId() {
+        return String(Date.now()) + '_' + Math.random().toString(36).slice(2, 8);
+      }
+
+      // Send command to TV and report real delivery status
+      function sendCommand(payload) {
+        var cmd = {
+          id: createCommandId(),
+          action: payload.action,
+          ts: Date.now()
+        };
+        if (payload.url) cmd.url = payload.url;
+        if (payload.name) cmd.name = payload.name;
+
+        var bodyStr = JSON.stringify(cmd);
+        var tasks = [];
+        setStatus('Sending to TV...', '');
+        btnSendStream.disabled = true;
+
+        // 1. Local Server Relay (when opened on http://<PC-IP>:8080/remote.html)
+        if (isLocalMode) {
+          tasks.push(
             fetch('/api/stream', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload)
-            }).catch(function(e) {});
-          }
-        } catch(e) {}
+              body: bodyStr
+            }).then(function(res) {
+              if (!res.ok) throw new Error('Local server HTTP ' + res.status);
+              return 'local server';
+            })
+          );
+        }
 
-        // 3. LocalStorage & BroadcastChannel for local test tabs
+        // 2. Cloud Sync via textdb.dev (CORS-enabled simple POST, no preflight)
+        var cloudUrl = CLOUD_SYNC_BASE + encodeURIComponent(ROOM_ID);
+        tasks.push(
+          fetch(cloudUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: bodyStr
+          }).then(function(res) {
+            if (!res.ok) throw new Error('Cloud sync HTTP ' + res.status);
+            return 'cloud';
+          })
+        );
+
+        // 3. Same-device / two-tab sync via localStorage
         try {
           localStorage.setItem('tv_remote_command', JSON.stringify({
-            cmd: payload,
-            time: Date.now()
+            cmd: cmd,
+            time: cmd.ts
           }));
-        } catch(e) {}
+        } catch (e) {}
 
-        showToast(payload.action === 'play' ? 'Playing on TV!' : 'Command sent!');
+        var settled = tasks.map(function(p) {
+          return p.then(
+            function(label) { return { ok: true, via: label }; },
+            function(err) { return { ok: false, err: err && err.message ? err.message : 'Network error' }; }
+          );
+        });
+
+        Promise.all(settled).then(function(results) {
+          btnSendStream.disabled = false;
+          var okVia = [];
+          var errors = [];
+          for (var i = 0; i < results.length; i++) {
+            if (results[i].ok) okVia.push(results[i].via);
+            else errors.push(results[i].err);
+          }
+
+          if (okVia.length > 0) {
+            var label = cmd.action === 'play' ? 'Sent to TV!' : 'Command sent!';
+            showToast(label, false);
+            setStatus('Delivered via ' + okVia.join(' + ') + ' at ' + new Date().toLocaleTimeString(), 'ok');
+          } else {
+            var errMsg = errors.join('; ') || 'Could not reach sync server';
+            showToast('Failed to send!', true);
+            setStatus('Send failed: ' + errMsg, 'err');
+          }
+        });
       }
 
       // Paste button using modern clipboard API
@@ -353,7 +495,7 @@
           navigator.clipboard.readText().then(function(text) {
             if (text) {
               streamUrlInput.value = text.trim();
-              showToast('URL Pasted!');
+              showToast('URL Pasted!', false);
             }
           }).catch(function() {
             streamUrlInput.focus();
@@ -368,8 +510,9 @@
         var url = streamUrlInput.value.trim();
         var name = channelNameInput.value.trim() || 'Live Match';
 
-        if (!url) {
-          alert('Please enter or paste a stream URL');
+        if (!isValidUrl(url)) {
+          showToast('Enter a valid http/https stream URL', true);
+          setStatus('URL must start with http:// or https://', 'err');
           streamUrlInput.focus();
           return;
         }
